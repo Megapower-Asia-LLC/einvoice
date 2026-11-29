@@ -36,8 +36,12 @@ carry Cloudflare's `cf_clearance` + the Bearer JWT — a bare fetch is 403'd).
 ```ts
 const c = await NatClient.login();                 // automated OCR-captcha login
 const [{ ban }] = await c.authorizedCompanies();
-// online (即時) — ≤200 rows, ≤1-month range:
+// online (即時) — range ≤ 2 months; splits around the 200-row limit, throws
+// NatOverLimitError when one day of one type is still over it (then use exportInvoices):
 const rows = await c.queryInvoices({ ban, from: "2026-08-01", to: "2026-08-31", invType: "1" });
+// by number: search the whole bimonthly 期別 (or wider), not a few days around your own
+// record's date, which can lag MoF's invoiceDate by weeks:
+const [inv] = await c.findInvoicesByNumber({ ban, invoiceNumber: "AB12345678", from: "2026-07-01", to: "2026-08-31" });
 // offline (非即時) — any size / a 期別:
 await c.createReportJob({ ban, from: "2026-07-01", to: "2026-07-31", invType: "1", fileType: "EXCEL" });
 const jobs = await c.listJobs();                   // decodes each job token (status "2" = done)
@@ -48,6 +52,16 @@ await c.close();
 
 `invType`: `"0"` 進銷項 / `"1"` 進項 / `"2"` 銷項. Demo: `bun run nat-client.ts 2026-08`
 (online 進項 count for the month).
+
+Online rows are plain JSON (`invoiceNumber`, `invoiceDate` as `yyyymmdd`, `salesAmount`,
+`taxAmount`, `totalAmount`, …). **B2C rows are tax-inclusive and unsplit**
+(`salesAmount === totalAmount`, `taxAmount === 0`), so derive net and tax yourself.
+An HTTP 204 is either "no rows" or "over the 200-row limit"; only the `x-inv-alert` header
+tells which. `queryInvoicePage` returns `null` for no rows and throws `NatOverLimitError`
+(which carries the real total) for over-limit. Dates go out as the true UTC instants of
+Taipei days (`iso()`); `<date>T00:00:00Z` would silently cover the next day too. Login retries only captcha
+misses. A credential or lock error stops at once with the platform's message
+(`NatLoginError`), because repeated bad passwords lock the account for 15 minutes.
 
 ### exportInvoices — high-level bulk export
 

@@ -27,7 +27,36 @@ export interface ReportJob {
   ban: string; // the job's own 統編 (decoded from the token) — filter downloads to your company
 }
 
-const iso = (d: string, end = false) => `${d}T${end ? "23:59:59.999" : "00:00:00.000"}Z`;
+/**
+ * A Taipei calendar date as the UTC instant the platform expects (what the SPA's date
+ * picker sends via `Date#toISOString()`): `iso("2024-07-10")` = `2024-07-09T16:00:00.000Z`,
+ * `iso("2024-07-10", true)` = `2024-07-10T15:59:59.999Z`. The server converts to Taipei and
+ * then keeps only the date. Sending `<date>T00:00:00Z..<date>T23:59:59Z` instead covers
+ * **two** days: a one-day query returned that day plus the next (48 + 33 rows), and a
+ * one-day CSV job held 625 + 454 invoices (verified 2026-11-27). Sub-day times are
+ * truncated to the date, so one day is the finest window.
+ */
+export const iso = (d: string, end = false): string =>
+  new Date(Date.parse(`${d}T00:00:00+08:00`) + (end ? 86_400_000 - 1 : 0)).toISOString();
+
+/** Today's date in Asia/Taipei (the portal's zone), YYYY-MM-DD. */
+export const taipeiToday = (): string => new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Taipei" });
+
+/** Whether a decoded job was created for the range starting at `from` (YYYY-MM-DD). */
+export const jobStartsOn = (job: Pick<ReportJob, "queryStartDate">, from: string): boolean =>
+  Date.parse(job.queryStartDate) === Date.parse(iso(from));
+
+/** YYYY-MM-DD plus `n` days. */
+function addDays(d: string, n: number): string {
+  const t = new Date(`${d}T00:00:00Z`);
+  t.setUTCDate(t.getUTCDate() + n);
+  return t.toISOString().slice(0, 10);
+}
+
+/** Whole days from `a` to `b` (YYYY-MM-DD). */
+function daysBetween(a: string, b: string): number {
+  return Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / 86_400_000);
+}
 
 /** One invoice (財政部 M row), keyed by the CSV headers, with its line items (D rows). */
 export interface NatInvoice {
@@ -162,6 +191,160 @@ function normalizeMasterRow(row: string[], header: string[]): string[] {
   return [...row.slice(0, buyerName), `${row[buyerName]},${row[buyerName + 1]}`, ...row.slice(buyerName + 2)];
 }
 
+/** A Spring Data page — the shape of every paged list response. */
+export interface NatPage<T> {
+  content: T[];
+  empty: boolean;
+  first: boolean;
+  last: boolean;
+  number: number; // 0-based page index
+  numberOfElements: number;
+  size: number;
+  totalElements: number;
+  totalPages: number;
+}
+
+/**
+ * One online-query (btb411w) row. Plain JSON fields — the `token` is only an opaque handle
+ * for the PDF/detail endpoints. Dates are `yyyymmdd`. **B2C (二聯式) rows carry
+ * `salesAmount === totalAmount` and `taxAmount === 0`**: the invoice is tax-inclusive, so
+ * MoF does not split the tax; a caller wanting net/tax for B2C must derive it.
+ */
+export interface NatInvoiceRow {
+  invoiceNumber: string;
+  invoiceDate: string; // yyyymmdd
+  invoiceTime?: string;
+  businessType: string | number; // 1 = B2B; B2C rows come back as 5 (queried as 2)
+  sellerId: string;
+  sellerName?: string;
+  buyerId: string;
+  buyerName?: string;
+  salesAmount: number | string;
+  taxAmount: number | string;
+  totalAmount: number | string;
+  token: string;
+  [field: string]: unknown;
+}
+
+/** Online-query 資料類型: 0 = 全部, 1 = 有買受人統編 (B2B), 2 = 無買受人統編 (B2C). */
+export type BusinessType = "0" | "1" | "2";
+
+/** One online request the query was split into, and what it returned. */
+export interface QuerySlice {
+  from: string;
+  to: string;
+  invType: InvType;
+  businessType: BusinessType;
+  /** `"no-content"` = HTTP 204 with the platform's no-data alert. */
+  result: "rows" | "no-content";
+  totalElements: number;
+}
+
+/**
+ * The online query refuses a result over its row limit (200): it answers **204 with no body**
+ * and an `x-inv-alert: BTB-BTB411W-0017-W` header whose `x-inv-params` are
+ * `["200", "<actual total>"]`. An empty result is also 204, but with `INV-SELECT-0001-W`.
+ */
+export class NatOverLimitError extends Error {
+  constructor(
+    readonly limit: number,
+    readonly total: number,
+  ) {
+    super(`NAT online query has ${total} rows, over the online limit of ${limit}`);
+    this.name = "NatOverLimitError";
+  }
+}
+
+/** Raw in-page fetch result. */
+export interface RawResponse {
+  status: number;
+  contentType: string;
+  text: string;
+  /** `x-inv-alert` — the platform's message code, e.g. INV-SELECT-0001-S/W, BTB-BTB411W-0017-W. */
+  alert?: string;
+  /** `x-inv-params` — URL-encoded JSON array of the message's arguments. */
+  alertParams?: string;
+}
+
+const ALERT_NO_DATA = "INV-SELECT-0001-W";
+const ALERT_OVER_LIMIT = "BTB-BTB411W-0017-W";
+
+/**
+ * Turn a raw response into JSON. An HTTP 204 is resolved by its `x-inv-alert` header:
+ * no-data (or no header) → `null`; over the row limit → NatOverLimitError; any other alert →
+ * an error naming it. Never read a 204 as `{}`: an over-limit 204 looks exactly like "no
+ * rows" and silently hid busy days. A 2xx that isn't JSON throws: parameter errors come back
+ * as `200 text/plain "Parameter validation failed."`, not as a 4xx.
+ */
+export function parseApiResponse<T>(method: string, url: string, r: RawResponse, opts: { allowEmpty?: boolean } = {}): T | null {
+  const where = `NAT ${method} ${url.split("?")[0]}`;
+  const snip = r.text.slice(0, 200);
+  const ct = r.contentType || "no content-type";
+  if (r.status < 200 || r.status >= 300) throw new Error(`${where} → HTTP ${r.status} (${ct}): ${snip}`);
+  if (r.status === 204) {
+    if (!r.alert || r.alert === ALERT_NO_DATA) return null;
+    let params: string[] = [];
+    try {
+      params = JSON.parse(decodeURIComponent(r.alertParams ?? "[]")) as string[];
+    } catch {}
+    if (r.alert === ALERT_OVER_LIMIT) throw new NatOverLimitError(Number(params[0]), Number(params[1]));
+    throw new Error(`${where} → HTTP 204 with alert ${r.alert} ${JSON.stringify(params)}`);
+  }
+  if (!r.text) {
+    // Job-create POSTs answer a bare 200 on success; everywhere else an empty 200 is anomalous.
+    if (opts.allowEmpty) return null;
+    throw new Error(`${where} → HTTP ${r.status} with an empty body (expected JSON, or 204 for no data)`);
+  }
+  try {
+    return JSON.parse(r.text) as T;
+  } catch {
+    throw new Error(`${where} → HTTP ${r.status} non-JSON body (${ct}): ${snip}`);
+  }
+}
+
+/** Fetch every page of a paged endpoint; checks the row count against totalElements. */
+export async function fetchAllPages<T>(
+  fetchPage: (page: number) => Promise<NatPage<T> | null>,
+  what: string,
+): Promise<{ rows: T[]; noContent: boolean }> {
+  const rows: T[] = [];
+  for (let page = 0; ; page++) {
+    const p = await fetchPage(page);
+    if (!p) {
+      if (page === 0) return { rows, noContent: true };
+      throw new Error(`${what}: page ${page} answered 204 after earlier pages had rows`);
+    }
+    rows.push(...(p.content ?? []));
+    if (p.last || !p.content?.length || page + 1 >= p.totalPages) {
+      if (rows.length !== p.totalElements) throw new Error(`${what}: got ${rows.length} row(s) but totalElements is ${p.totalElements}`);
+      return { rows, noContent: false };
+    }
+  }
+}
+
+/** Largest page size the SPA offers (10/20/50/100/200); the API's default is 20. */
+const PAGE_SIZE = 200;
+
+/**
+ * Repair a NAT D row where unquoted commas in a free-text column (seen live in 品名, e.g.
+ * "…(原價 7,360)") split it into extra cells. Each free-text column is tried as the merge
+ * site; the repair is accepted only if exactly one choice leaves 數量/單價/金額 numeric —
+ * otherwise the row is returned as-is and the caller's width check rejects it.
+ */
+function normalizeDetailRow(row: string[], header: string[]): string[] {
+  const extra = row.length - header.length;
+  if (extra < 1 || extra > 8) return row;
+  const numeric = ["數量", "單價", "金額"].map((h) => header.indexOf(h));
+  if (numeric.some((i) => i < 0)) return row;
+  const isNum = (v: string | undefined) => /^-?\d+(\.\d+)?$/.test(v ?? "");
+  const candidates = ["品名", "單一欄位備註"]
+    .map((h) => header.indexOf(h))
+    .filter((i) => i >= 0)
+    .map((i) => [...row.slice(0, i), row.slice(i, i + extra + 1).join(","), ...row.slice(i + extra + 1)])
+    .filter((r) => numeric.every((i) => isNum(r[i])));
+  return candidates.length === 1 ? candidates[0] : row;
+}
+
 export class NatClient {
   private constructor(
     readonly browser: Browser,
@@ -170,25 +353,35 @@ export class NatClient {
     readonly loginBan: string,
   ) {}
 
+  /** @internal Wrap an already-authenticated page (tests pass a fake `evaluate`). */
+  static fromPage(page: Pick<Page, "evaluate">, loginBan: string): NatClient {
+    return new NatClient(null as unknown as Browser, null as unknown as BrowserContext, page as Page, loginBan);
+  }
+
   /** Log in (automated captcha) and return a ready client. */
   static async login(): Promise<NatClient> {
     const s = await login();
     return new NatClient(s.browser, s.ctx, s.page, s.ban);
   }
 
-  /** In-page fetch → JSON. Reads the Bearer token from sessionStorage each call. */
-  private async apiJson<T>(method: "GET" | "POST", url: string, body?: unknown): Promise<T> {
+  /** In-page fetch → JSON, or `null` for HTTP 204 (see parseApiResponse). Reads the Bearer token from sessionStorage each call. */
+  private async apiJson<T>(method: "GET" | "POST", url: string, body?: unknown, opts: { allowEmpty?: boolean } = {}): Promise<T | null> {
     const r = await this.page.evaluate(
       async ({ method, url, body }) => {
         const headers: Record<string, string> = { Authorization: `Bearer ${sessionStorage.getItem("token")}` };
         if (body !== undefined) headers["Content-Type"] = "application/json";
         const res = await fetch(url, { method, headers, credentials: "include", body: body !== undefined ? JSON.stringify(body) : undefined });
-        return { status: res.status, text: await res.text() };
+        return {
+          status: res.status,
+          contentType: res.headers.get("content-type") || "",
+          text: await res.text(),
+          alert: res.headers.get("x-inv-alert") ?? undefined,
+          alertParams: res.headers.get("x-inv-params") ?? undefined,
+        };
       },
       { method, url, body },
     );
-    if (r.status < 200 || r.status >= 300) throw new Error(`NAT ${method} ${url} → ${r.status}: ${r.text.slice(0, 200)}`);
-    return (r.text ? JSON.parse(r.text) : {}) as T;
+    return parseApiResponse<T>(method, url, r, opts);
   }
 
   /** In-page fetch → binary (base64 across the boundary). */
@@ -215,8 +408,9 @@ export class NatClient {
   }
 
   /** 統編s this login can act for. */
-  authorizedCompanies(): Promise<Array<{ ban: string; companyName: string; closed: boolean }>> {
-    return this.apiJson("GET", "https://service-m.einvoice.nat.gov.tw/btb/settings/api/btb002i/company/authorized");
+  async authorizedCompanies(): Promise<Array<{ ban: string; companyName: string; closed: boolean }>> {
+    type Company = { ban: string; companyName: string; closed: boolean };
+    return (await this.apiJson<Company[]>("GET", "https://service-m.einvoice.nat.gov.tw/btb/settings/api/btb002i/company/authorized")) ?? [];
   }
 
   /** Resolve the credential's 統編 against the companies this login may access. */
@@ -228,22 +422,110 @@ export class NatClient {
   }
 
   /**
-   * Online invoice query (即時). Returns up to **200** rows; throws none for empty.
-   * Use a ≤1-month range so 進項 stays under 200; otherwise use the offline job.
+   * One page of the online invoice query (即時). Returns `null` when there are no rows and
+   * throws NatOverLimitError when the result is over 200 rows. Prefer queryInvoices().
    */
-  async queryInvoices(opts: { ban: string; from: string; to: string; invType: InvType }): Promise<Array<Record<string, unknown>>> {
+  queryInvoicePage(opts: {
+    ban: string;
+    from: string; // YYYY-MM-DD (range ≤ 2 months)
+    to: string;
+    invType: InvType;
+    businessType: BusinessType;
+    invoiceNumberBegin?: string;
+    invoiceNumberEnd?: string;
+    page?: number;
+    size?: number;
+  }): Promise<NatPage<NatInvoiceRow> | null> {
     const qs = new URLSearchParams({
       invoiceDateBegin: iso(opts.from),
       invoiceDateEnd: iso(opts.to, true),
       companyBan: opts.ban,
       queryInvType: opts.invType,
-      queryBusinessType: "0",
+      queryBusinessType: opts.businessType,
       invStatus: "0",
       invType: "00",
       showMessage: "true",
+      page: String(opts.page ?? 0),
+      size: String(opts.size ?? PAGE_SIZE),
     });
-    const r = await this.apiJson<{ content?: Array<Record<string, unknown>> }>("GET", `${API}/api/btb411w/invoice?${qs}`);
-    return r.content ?? [];
+    // The SPA's own names (from its generated API client) are invoiceNumberBegin/End;
+    // invoiceNumberStart/End (the UI model's names) make the query 204.
+    if (opts.invoiceNumberBegin) qs.set("invoiceNumberBegin", opts.invoiceNumberBegin);
+    if (opts.invoiceNumberEnd) qs.set("invoiceNumberEnd", opts.invoiceNumberEnd);
+    return this.apiJson<NatPage<NatInvoiceRow>>("GET", `${API}/api/btb411w/invoice?${qs}`);
+  }
+
+  /**
+   * Online invoice query (即時): every row in [from, to] (range ≤ 2 months). The platform
+   * refuses any result over 200 rows, so an over-limit request is split: 進銷項 into 進項 +
+   * 銷項, then 全部 into B2B + B2C, then the date range in halves. A single day of a single
+   * type that is still over 200 rows cannot be read online — that throws NatOverLimitError;
+   * use exportInvoices (the 非即時 CSV job) for it. `onSlice` reports each request that
+   * answered, including empty ones. Optional `invoiceNumberBegin`/`End` filter by number.
+   */
+  async queryInvoices(opts: {
+    ban: string;
+    from: string;
+    to: string;
+    invType: InvType;
+    businessType?: BusinessType;
+    invoiceNumberBegin?: string;
+    invoiceNumberEnd?: string;
+    onSlice?: (slice: QuerySlice) => void;
+  }): Promise<NatInvoiceRow[]> {
+    const out = new Map<string, NatInvoiceRow>();
+    const run = async (from: string, to: string, invType: InvType, businessType: BusinessType): Promise<void> => {
+      try {
+        const { rows, noContent } = await fetchAllPages(
+          (page) => this.queryInvoicePage({ ...opts, from, to, invType, businessType, page }),
+          `NAT invoice query ${invType}/${businessType} ${from}..${to}`,
+        );
+        opts.onSlice?.({ from, to, invType, businessType, result: noContent ? "no-content" : "rows", totalElements: rows.length });
+        for (const row of rows) out.set(`${row.sellerId}|${row.buyerId}|${row.invoiceNumber}|${row.invoiceDate}`, row);
+      } catch (e) {
+        if (!(e instanceof NatOverLimitError)) throw e;
+        if (invType === "0") {
+          await run(from, to, "1", businessType);
+          await run(from, to, "2", businessType);
+        } else if (businessType === "0") {
+          await run(from, to, invType, "1");
+          await run(from, to, invType, "2");
+        } else if (from < to) {
+          const mid = addDays(from, Math.floor(daysBetween(from, to) / 2));
+          await run(from, mid, invType, businessType);
+          await run(addDays(mid, 1), to, invType, businessType);
+        } else {
+          e.message = `NAT online query ${invType}/${businessType} on ${from} has ${e.total} rows, over the online limit of ${e.limit} — use exportInvoices for it`;
+          throw e;
+        }
+      }
+    };
+    await run(opts.from, opts.to, opts.invType, opts.businessType ?? "0");
+    return [...out.values()];
+  }
+
+  /**
+   * Find invoices by number within [from, to] (any length; queried in ≤1-month windows).
+   * A number can legitimately recur in a later 期別, hence an array. Pass at least the whole
+   * bimonthly 期別, not a few days around a system's own date: that date can lag MoF's
+   * invoiceDate by weeks (one invoice was 20 days earlier at MoF than in the issuer's DB).
+   */
+  async findInvoicesByNumber(opts: { ban: string; invoiceNumber: string; from: string; to: string; invType?: InvType }): Promise<NatInvoiceRow[]> {
+    if (!/^[A-Z]{2}\d{8}$/.test(opts.invoiceNumber)) throw new Error(`not an invoice number: ${opts.invoiceNumber}`);
+    const found = new Map<string, NatInvoiceRow>();
+    for (const ym of monthsBetween(opts.from, opts.to)) {
+      const { from, to } = monthChunkRange(ym, opts.from, opts.to);
+      const rows = await this.queryInvoices({
+        ban: opts.ban,
+        from,
+        to,
+        invType: opts.invType ?? "2",
+        invoiceNumberBegin: opts.invoiceNumber,
+        invoiceNumberEnd: opts.invoiceNumber,
+      });
+      for (const r of rows) if (r.invoiceNumber === opts.invoiceNumber) found.set(`${r.sellerId}|${r.buyerId}|${r.invoiceDate}`, r);
+    }
+    return [...found.values()];
   }
 
   /** Create a 非即時 (async) report job. Range ≤ 2 months. Returns the raw response. */
@@ -257,22 +539,34 @@ export class NatClient {
       invType: "00",
       fileType: opts.fileType ?? "EXCEL",
       queryType: "I",
-    });
+    }, { allowEmpty: true }); // success is a bare 200 (verified 2026-11-27)
   }
 
   /** List report jobs applied within [applyFrom, applyTo] (defaults: today). Decodes each token. */
   async listJobs(opts: { applyFrom?: string; applyTo?: string } = {}): Promise<ReportJob[]> {
-    const today = (await this.page.evaluate(() => new Date().toISOString().slice(0, 10))) as string;
-    const qs = new URLSearchParams({
-      queryApplyDateStart: iso(opts.applyFrom ?? today),
-      queryApplyDateEnd: iso(opts.applyTo ?? today, true),
-      showMessage: "true",
-      page: "0",
-      size: "500",
-    });
-    const r = await this.apiJson<{ content?: Array<{ token: string }> }>("GET", `${API}/api/btb411w/reportJob/xlsx?${qs}`);
+    const today = taipeiToday();
+    return this.listReportJobs("btb411w", opts.applyFrom ?? today, opts.applyTo ?? today);
+  }
+
+  /**
+   * List one screen's 非即時 jobs applied in [applyFrom, applyTo]: all pages, tokens decoded,
+   * 204 = no jobs. `processStatus` is required — without it the API answers
+   * `200 text/plain "Parameter validation failed."`; `A` = all statuses (the SPA default).
+   */
+  private async listReportJobs(screen: "btb411w" | "btb412w", applyFrom: string, applyTo: string): Promise<ReportJob[]> {
+    const { rows } = await fetchAllPages((page) => {
+      const qs = new URLSearchParams({
+        queryApplyDateStart: iso(applyFrom),
+        queryApplyDateEnd: iso(applyTo, true),
+        processStatus: "A",
+        showMessage: "true",
+        page: String(page),
+        size: String(PAGE_SIZE),
+      });
+      return this.apiJson<NatPage<{ token: string }>>("GET", `${API}/api/${screen}/reportJob/xlsx?${qs}`);
+    }, `NAT ${screen} job list`);
     // spread decoded fields first, then the raw list token last (decoded has token:null)
-    return (r.content ?? []).map((c) => ({ ...NatClient.decodeJobToken(c.token), token: c.token }) as ReportJob);
+    return rows.map((c) => ({ ...NatClient.decodeJobToken(c.token), token: c.token }) as ReportJob);
   }
 
   /** Download a completed job's file (XLSX/CSV bytes). Pass a job from listJobs(). */
@@ -312,7 +606,7 @@ export class NatClient {
               j.sellbuyType === opts.invType &&
               j.fileType === "CSV" &&
               j.status === "2" &&
-              j.queryStartDate?.startsWith(ym) &&
+              jobStartsOn(j, from) &&
               Date.parse(j.applyDate) >= stamp - 60_000,
           )
           .sort((a, b) => b.seqNo - a.seqNo)[0];
@@ -363,11 +657,12 @@ export class NatClient {
         } // skip header
         // Same strict-width policy as M rows: a D row that doesn't line up with its
         // header would silently shift line-item values, so refuse rather than corrupt it.
-        if (r.length !== dHead.length) {
-          throw new Error(`NAT D row has ${r.length} columns, expected ${dHead.length} — unrecognized delimiter corruption`);
+        const d = normalizeDetailRow(r, dHead);
+        if (d.length !== dHead.length) {
+          throw new Error(`NAT D row has ${d.length} columns, expected ${dHead.length} — unrecognized delimiter corruption`);
         }
         const item: Record<string, string> = {};
-        for (let i = 1; i < dHead.length; i++) item[dHead[i]] = r[i] ?? "";
+        for (let i = 1; i < dHead.length; i++) item[dHead[i]] = d[i] ?? "";
         invoices[invoices.length - 1]?.items.push(item);
       }
     }
@@ -386,21 +681,13 @@ export class NatClient {
       alwStatus: "0",
       fileType: opts.fileType ?? "EXCEL",
       queryType: "A",
-    });
+    }, { allowEmpty: true });
   }
 
   /** List 折讓 report jobs applied within [applyFrom, applyTo] (defaults today); decodes tokens. */
   async listAllowanceJobs(opts: { applyFrom?: string; applyTo?: string } = {}): Promise<ReportJob[]> {
-    const today = (await this.page.evaluate(() => new Date().toISOString().slice(0, 10))) as string;
-    const qs = new URLSearchParams({
-      queryApplyDateStart: iso(opts.applyFrom ?? today),
-      queryApplyDateEnd: iso(opts.applyTo ?? today, true),
-      showMessage: "true",
-      page: "0",
-      size: "500", // return all of today's jobs, not just page 1 (else a completed job can be hidden)
-    });
-    const r = await this.apiJson<{ content?: Array<{ token: string }> }>("GET", `${API}/api/btb412w/reportJob/xlsx?${qs}`);
-    return (r.content ?? []).map((c) => ({ ...NatClient.decodeJobToken(c.token), token: c.token }) as ReportJob);
+    const today = taipeiToday();
+    return this.listReportJobs("btb412w", opts.applyFrom ?? today, opts.applyTo ?? today);
   }
 
   /** Download a completed 折讓 job's file. */
@@ -430,7 +717,7 @@ if (import.meta.main) {
     const ban = company.ban;
     console.log("logged in; company:", company.companyName, ban);
     const rows = await c.queryInvoices({ ban, from: `${ym}-01`, to: `${ym}-${String(last).padStart(2, "0")}`, invType: "1" });
-    console.log(`進項 ${ym}: ${rows.length} row(s) (online, ≤200)`);
+    console.log(`進項 ${ym}: ${rows.length} row(s) (online, all pages)`);
   } finally {
     await c.close();
   }

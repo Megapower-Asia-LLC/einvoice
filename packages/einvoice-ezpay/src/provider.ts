@@ -45,6 +45,15 @@ import {
   assertValidVoidAllowancePayload,
   assertValidVoidPayload,
 } from "./validation.js";
+import {
+  type CreateTrackInput,
+  type EzpayTrack,
+  type SearchTracksInput,
+  type SetTrackStatusInput,
+  createTrack,
+  searchTracks,
+  setTrackStatus,
+} from "./track.js";
 
 /** Unified carrier type → ezPay CarrierType. */
 const CARRIER_TYPE: Record<Carrier["type"], string> = {
@@ -141,6 +150,21 @@ export class EzpayProvider implements InvoiceProvider {
       });
     }
   }
+
+  /**
+   * 字軌管理 — register, pause/activate/disable, and list the 字軌 ranges the
+   * store issues from. Needs `config.companyId` (會員編號); see the README.
+   * Not cross-provider.
+   */
+  readonly track = {
+    /** 新增字軌 — register a range obtained from 財政部. The first one is auto-activated. */
+    create: (input: CreateTrackInput): Promise<EzpayTrack> => createTrack(this.config, input),
+    /** 字軌資料管理 — change a range's status. `DISABLED` cannot be undone. */
+    setStatus: (input: SetTrackStatusInput): Promise<EzpayTrack> =>
+      setTrackStatus(this.config, input),
+    /** 字軌資料查詢 — the ranges of one period (`[]` when there are none). */
+    search: (input: SearchTracksInput): Promise<EzpayTrack[]> => searchTracks(this.config, input),
+  };
 
   /** Escape hatch: call any ezPay endpoint with raw PostData_ params. */
   raw(path: string, postData: Record<string, string | number | undefined>): Promise<EzpayResult> {
@@ -521,8 +545,14 @@ function parseEzpayDate(value: unknown): Date {
   return new Date(`${m[1]}-${m[2]}-${m[3]}T${m[4]}:${m[5]}:${m[6]}+08:00`);
 }
 
+/**
+ * ezPay `invoice_search` → unified status. `InvoiceStatus` is `"1"` for an issued
+ * invoice and `"2"` once it is voided, on both lookup types; an allowance leaves
+ * it at `"1"` (verified live on the test host 2026-11-24, issue #13; the
+ * cross-border adapter maps the same field the same way). The merchant backend
+ * lists `0` as 待開立 and `3` as 預約開立 — neither is a void, and the unified
+ * model has no pending status, so everything other than `2` reads as ISSUED.
+ */
 function deriveStatus(result: Record<string, unknown>): InvoiceStatus {
-  const s = result.InvoiceStatus;
-  if (s === "0" || s === 0) return InvoiceStatus.VOIDED;
-  return InvoiceStatus.ISSUED;
+  return String(result.InvoiceStatus ?? "") === "2" ? InvoiceStatus.VOIDED : InvoiceStatus.ISSUED;
 }

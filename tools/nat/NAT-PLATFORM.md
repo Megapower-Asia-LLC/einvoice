@@ -46,13 +46,22 @@ Flow (ORY-Hydra):
 3. **Submit:** `POST service-mc/act/login/api/client/doLogin` (JSON):
    `{ loginType:"U", userType:"B", loginChallenge:<X>, ban, customId:<帳號>, password,
       captchaToken, captcha:<5 digits> }`
-   → `200 { "redirectTo": "<sso/oauth2/auth?...&login_verifier=…>" }` on success (wrong
-   captcha → an error instead).
+   → `200 { "redirectTo": "<sso/oauth2/auth?...&login_verifier=…>" }` on success. The SPA
+   navigates at once, so the body is often unreadable by the time a listener gets it —
+   treat any 2xx as accepted and confirm by the page leaving `/accounts/login`. A wrong
+   captcha is `400` "Image verification code verification failed." (verified 2026-11-27).
 4. **Complete OAuth:** navigate `redirectTo` → `consent/doConsent?consent_challenge=…`
    → `…&consent_verifier=…` → `code` → dashboard, and `sessionStorage.token` is set.
 
-Automated end-to-end in `nat-session.ts` (`login()`; captcha solved by the OCR below;
-retries until accepted). Verified: logs in, extracts the JWT.
+Automated end-to-end in `nat-session.ts` (`login()`; captcha solved by the OCR below).
+Verified: logs in, extracts the JWT.
+
+⚠️ **Failed password submits lock the account** ("此帳號將被鎖定15分鐘" — an earlier
+version retried 8 times blindly and locked an account). `login()` reads each `doLogin`
+response and retries **only** a captcha rejection (or a click that never submitted);
+anything else — wrong credentials, a lock, an unrecognised message — stops at once with
+a `NatLoginError` carrying the platform's message (`classifyDoLogin`). Never script a
+login against an account whose credentials you have not just confirmed.
 
 ## 2. Captcha OCR (onnxruntime-web + jimp)
 
@@ -74,29 +83,83 @@ Screen `BTB411W`, three tabs: **線上查詢** (online, ≤200) / **非即時查
 **新增** (create an offline job). SPA chunks: `btb411w-online`, `btb411w-online-detail`,
 `btb411w-offline`, `btb411w-offline-add(-cb)`.
 
-### 3.1 Online query ★ (verified)
+### 3.1 Online query ★ (verified 2026-11-27)
 
-`GET service-m/btb/report/api/btb411w/invoice` with Bearer JWT. Query params (verified):
+`GET service-m/btb/report/api/btb411w/invoice` with Bearer JWT. Param names below come
+from the SPA's own generated API client (`btb411wQueryInvoice`), not from UI labels:
 
 | param | meaning |
 |-------|---------|
-| `invoiceDateBegin` / `invoiceDateEnd` | ISO `YYYY-MM-DDTHH:mm:ss.SSSZ` range |
-| `companyBan` | 營業人統編 |
-| `queryInvType` | **1 = 進項, 2 = 銷項** (銷&進 = both) |
-| `queryBusinessType` | 資料類型 (0 = 全部 / 有買受人統編 / 無買受人統編) |
+| `invoiceDateBegin` / `invoiceDateEnd` | **required**. Range ≤ 2 months (the SPA enforces it). See the date note below |
+| `companyBan` | **required**. 營業人統編 |
+| `queryInvType` | 1 = 進項, 2 = 銷項, 0 = 進銷項 |
+| `queryBusinessType` | 資料類型: 0 = 全部, 1 = 有買受人統編 (B2B), 2 = 無買受人統編 (B2C). ⚠️ see below |
 | `invStatus` | 發票狀態 (0 = 全部) |
 | `invType` | 發票類別 (`00` = 全部) |
+| `invoiceNumberBegin` / `invoiceNumberEnd` | number range, same 字軌. **Not** `invoiceNumberStart/End` (the UI model's names: those make the query 204) |
+| `sellerBan`, `buyerBan`, `senderBan`, `cellphoneBarcode` | optional filters |
+| `modifyDateBegin` / `modifyDateEnd` | 最後異動日期 range |
+| `page`, `size`, `sort` | Spring paging. **Default size is 20.** The SPA offers 10/20/50/100/200 |
 | `showMessage` | `true` |
 
-Response: `{ "content": [ { "token": "<JWT-ish blob encoding the invoice fields>", … } ] }`.
-Result columns seen in the UI: 發票號碼, 買受人註記欄, 發票日期, 銷售額合計, 應稅/零稅/免稅銷售額,
-營業稅, … The SPA also exposes optional filters: `invoiceNumberStart/End`, `buyerTaxId`,
-`buyerName`, `sellerId`, `sellerName`, `carrierType`/`carrierId`, `invoicePeriod` (期別),
-最後異動日期 range, 手機條碼.
+**Dates: send the true UTC instants of Taipei calendar days**, as the SPA's date picker
+does (`Date#toISOString()`): 2024-07-10 is `2024-07-09T16:00:00.000Z` ..
+`2024-07-10T15:59:59.999Z` (`iso()` in `nat-client.ts`). The server converts to Taipei and
+keeps only the **date**, so one day is the finest window. ⚠️ `<date>T00:00:00Z` ..
+`<date>T23:59:59Z` covers **two** days. A one-day query returned 48 rows of that day plus
+33 of the next. A one-day CSV job held 625 + 454 invoices. A month's query picked up the
+next month's 1st. (Verified 2026-11-27. The client used that wrong form until then, so
+exports taken before it include each range's following day; see §3.3.)
 
-**Hard limit: 200 rows.** A single **month** of 進項 is typically well under 200 for a
-small business, so query per-month by date range. A **期別 (bimonthly)** or busy month
-can exceed 200 → use the offline job (§3.3).
+**Response: a Spring page**: `{ content, empty, first, last, number, numberOfElements,
+size, totalElements, totalPages }`. The default size is 20, so read every page. A client
+that reads only `content` silently truncates at 20 rows. `queryInvoices` pages with
+`size=200` and checks the row count against `totalElements`.
+
+⚠️⚠️ **Hard limit: 200 rows per query, and an over-limit result looks like "no data".**
+Both answer **HTTP 204 with an empty body**. Only the `x-inv-alert` header tells them
+apart (`x-inv-params` is a URL-encoded JSON array):
+
+| `x-inv-alert` | `x-inv-params` | meaning |
+|---|---|---|
+| `INV-SELECT-0001-S` | `[]` | 200, rows in the body |
+| `INV-SELECT-0001-W` | `[]` | 204, no rows |
+| `BTB-BTB411W-0017-W` | `["200","339"]` | 204, **339 rows, over the limit of 200** |
+
+This one behaviour explains every "never answers" symptom seen earlier. 銷項 with
+`queryBusinessType=0` looked dead, but it works on any day under 200 rows; busy days are
+over the limit. Some B2C invoices were missing from per-type scans because those days'
+B2C results were over the limit too. `parseApiResponse` returns `null` for no-data and
+throws `NatOverLimitError(limit, total)` for over-limit. `queryInvoices` splits an
+over-limit request in this order: 進銷項 → 進項 + 銷項, then 全部 → B2B + B2C, then the date
+range in halves. A single day of one type that is still over 200 cannot be read online
+and throws. Use `exportInvoices` (the 非即時 CSV job) for that. A month of B2B sales took
+10 requests (1,340 rows). One busy day had 577 B2C invoices, which only the job can
+return.
+
+A **parameter error is `200 text/plain` "Parameter validation failed."**, not a 4xx. So a
+non-JSON 2xx must throw with its first bytes.
+
+**Number lookup** (`findInvoicesByNumber`): set `invoiceNumberBegin = invoiceNumberEnd =
+<number>`. The date params stay required, and with true-UTC dates the window is strict.
+⚠️ **Search the whole bimonthly filing period (期別), or wider, never just a few days.**
+An issuing system's own date can lag MoF's `invoiceDate` by weeks. One invoice was
+recorded locally as 2022-06-29, but MoF holds it as 2022-06-09, 20 days earlier. A ±10-day
+window around the local date missed it; only a scan of the full period found it
+(reported 2026-11-27). A number filter keeps every result tiny, so a full period costs one
+request per month.
+
+**Rows are plain JSON objects**, not tokens. Fields seen: `invoiceNumber`, `invoiceDate`
+(`yyyymmdd`), `invoiceTime`, `businessType`, `sellerId`, `sellerName`, `buyerId`,
+`buyerName`, `salesAmount`, `taxAmount`, `totalAmount` (numbers), `zeroTaxSalesAmount`,
+`freeTaxSalesAmount`, `taxType`, `invType`, `extStatus`, … plus a `token`. The `token` is
+an opaque handle that the PDF/detail endpoints take. `businessType` is `1` for B2B. B2C
+rows come back as `5`, whether they are queried as `2` or `0`.
+
+**B2C (二聯式) amounts are tax-inclusive and not split:** `salesAmount === totalAmount` and
+`taxAmount === 0`. Example: a B2C invoice reads 3780 / 0 / 3780, while a B2B one reads
+9600 / 480 / 10080. A caller that needs net and tax for B2C must derive them (5%:
+`tax = total − round(total / 1.05)`).
 
 ### 3.1.1 進項 vs 銷項 (queryInvType) & how to tell them apart
 
@@ -142,7 +205,7 @@ All three verified live (created a 進項 job → completed → downloaded the X
 | **list jobs** | `btb411wQueryXlsxReportJob` | `GET  /api/btb411w/reportJob/xlsx` (PDF: `/reportJob/pdf`) |
 | **download** | `btb411wDownloadReport` | `POST /api/btb411w/download/{jobType}` → XLSX blob |
 
-**Create body** (verified) — note `companyBan` is an **array** and `queryType:"I"` is fixed
+**Create body** (verified; success is a **bare `200` with an empty body**) — note `companyBan` is an **array** and `queryType:"I"` is fixed
 (invoice; the 依期別/年月/日期 UI mode just resolves to `invStartDate`/`invEndDate`):
 ```json
 { "invStartDate":"2026-08-01T00:00:00.000Z", "invEndDate":"2026-08-31T23:59:59.999Z",
@@ -152,8 +215,17 @@ All three verified live (created a 進項 job → completed → downloaded the X
 `fileType` = `EXCEL` | `CSV`; `queryInvType` 1 進項 / 2 銷項; optional `invNoStart/End`,
 `sellerBan`/`buyerBan`, `lastProcessDateStart/End` (最後異動日期). **Range ≤ 2 months**.
 
-**List** `GET /api/btb411w/reportJob/xlsx?queryApplyDateStart=<ISO>&queryApplyDateEnd=<ISO>&showMessage=true&page=0&size=0`
-→ `{ content: [ { token } ] }`. Each `token` is a JWT whose `data` (base64 JSON) decodes to
+**List** `GET /api/btb411w/reportJob/xlsx?queryApplyDateStart=<ISO>&queryApplyDateEnd=<ISO>&processStatus=A&showMessage=true&page=0&size=200`
+→ a Spring page `{ content: [ { token } ], totalElements, … }`; 204 = no jobs. The apply
+dates and the create body's `invStartDate`/`invEndDate` follow the same true-UTC
+convention as §3.1. ⚠️ A job created with `<date>T00:00:00Z..T23:59:59Z` exports one extra
+day. Monthly archives made before 2026-11-27 include the next month's 1st; `exportInvoices`
+dedupes exact overlaps, but a standalone month file does not. Match a decoded job to its
+request by instant (`jobStartsOn`), not by string prefix: `queryStartDate` reads
+`2024-06-30T16:00:00Z` for July.
+⚠️ **`processStatus` is required.** Without it the answer is `200 text/plain` "Parameter
+validation failed." for every `size` (an earlier `listJobs` broke on exactly this). `A`
+is all statuses, the SPA default. The 折讓 list (`btb412w`) has the same signature. Each `token` is a JWT whose `data` (base64 JSON) decodes to
 the job: `{ jobType, applyDate, ban, queryStartDate, queryEndDate, sellbuyType(1 進項),
 fileType, status, seqNo, filePath, dataCount, companyName, … }`. **`status:"2"` = 處理完成**
 (filePath + dataCount populated). Jobs completed near-instantly here (the "每2小時執行一次"
@@ -174,10 +246,16 @@ GET; not on bare tab open.)
   媒體申報檔下載(非即時), 申報第7條第4款…查詢, 第7條第4款零稅率進/銷項發票, 漏上傳資料清冊,
   未依限或未據實上傳明細. (Other screens: btb401w/402w/403w/404w… = 發票/折讓 upload etc.)
 
-## 5. Plan for a NAT client
+## 5. The NAT client (`nat-client.ts`)
 
-Playwright-based (Cloudflare): `login()` (OCR captcha, one session) → keep the context →
-`queryInvoices({from,to,invType})` via `context.request.get(...)` with the Bearer JWT →
-for > 200 rows, submit an offline job and poll `非即時查詢` for the download. Decode each
-result row's `token` (nested base64 JSON) into invoice fields. Reuse the OCR module
-(`ocr.ts`) verbatim.
+Playwright-based (Cloudflare): `login()` (OCR captcha, one session) → data calls via an
+in-page `fetch` with the Bearer JWT. `queryInvoices` does the online query. It reads all
+pages and splits around the 200-row limit, throwing when a single day is still over it.
+`findInvoicesByNumber` looks up by number. `exportInvoices` is the complete path: it runs
+a 非即時 CSV job per month, polls, downloads and parses it. One month of 銷項 measured 15,459 invoices
+in ~30 s (2026-11-27).
+
+The M/D CSV has unquoted commas in free text. 買方名稱 is repaired on M rows. 品名 and
+單一欄位備註 are repaired on D rows, where the platform also truncates 品名, so a split
+piece can be empty. A row is repaired only when exactly one merge leaves the numeric
+columns numeric; otherwise parsing throws rather than shift values.
